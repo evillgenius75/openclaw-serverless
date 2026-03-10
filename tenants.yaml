@@ -1,0 +1,10 @@
+tenants:
+  alice:
+    display_name: "Alice Smith"
+    telegram_user_id: "YOUR_TELEGRAM_USER_ID"
+    telegram_enabled: true
+    slack_enabled: false
+    min_instances: 0
+    max_instances: 1
+    cpu: "2"
+    memory: "2Gi"

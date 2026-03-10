@@ -1,0 +1,11 @@
+# Replace with your GCP project and region
+project_id = "your-gcp-project-id"
+region     = "us-central1"
+
+# Optional: shared skills repo (leave empty to skip)
+skills_repo_url = ""
+skills_repo_ref = "main"
+
+# Updated after running: scripts/build.sh
+agent_image  = "us-central1-docker.pkg.dev/your-gcp-project-id/openclaw/agent:latest"
+router_image = "us-central1-docker.pkg.dev/your-gcp-project-id/openclaw/router:latest"

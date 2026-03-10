@@ -1,0 +1,16 @@
+{
+  "name": "openclaw-serverless-router",
+  "version": "1.0.0",
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "express": "^4.21.0",
+    "@google-cloud/secret-manager": "^5.6.0",
+    "google-auth-library": "^9.14.0"
+  },
+  "scripts": {
+    "start": "node index.js"
+  }
+}
