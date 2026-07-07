@@ -142,6 +142,7 @@ Each tenant gets strict resource isolation — zero cross-tenant data access:
 
 ```
 openclaw-serverless/
+├── cloudbuild.yaml           # Cloud Build config for agent + router images
 ├── tenants.yaml              # Tenant definitions + model/provider defaults
 ├── agent/
 │   ├── Dockerfile            # Extends openclaw-gateway base image
@@ -169,8 +170,9 @@ openclaw-serverless/
 - GCP project with billing enabled
 - `gcloud` CLI authenticated
 - `terraform` or `opentofu` installed
-- Docker with `linux/amd64` build support
 - Vertex AI API enabled (Terraform enables this automatically when Vertex provider is on)
+
+No local Docker installation is required — images are built remotely via [Cloud Build](https://cloud.google.com/build).
 
 ### 1. Clone and configure
 
@@ -193,6 +195,7 @@ Terraform enables required APIs on apply, but you can pre-enable them:
 gcloud services enable run.googleapis.com \
   secretmanager.googleapis.com \
   artifactregistry.googleapis.com \
+  cloudbuild.googleapis.com \
   aiplatform.googleapis.com
 
 gcloud artifacts repositories create openclaw-serverless \
@@ -200,11 +203,14 @@ gcloud artifacts repositories create openclaw-serverless \
   --location=$REGION
 ```
 
-### 3. Build and push container images
+### 3. Build and push container images (Cloud Build)
 
 ```bash
 ./scripts/build.sh
+# Optional: ./scripts/build.sh --tag v1.0.0
 ```
+
+This submits a Cloud Build job that builds both images in parallel and pushes them to Artifact Registry. View build logs in the [Cloud Build console](https://console.cloud.google.com/cloud-build/builds).
 
 ### 4. Define your tenant
 
@@ -374,6 +380,7 @@ Each tenant is a fully independent island with its own service account, GCS buck
 | Decision | Rationale |
 |----------|-----------|
 | **Vertex AI via service account ADC** | No API keys to manage; Cloud Run metadata server provides credentials automatically |
+| **Cloud Build for images** | No local Docker required; builds run in GCP and push directly to Artifact Registry |
 | **`gcp-vertex-credentials` marker** | Required for OpenClaw to use Bearer auth instead of API key on Cloud Run (no credentials file) |
 | **OpenClaw-aligned `openclaw.json`** | Matches main repo config: `agents.defaults.model`, `models.providers`, `plugins.entries` |
 | **Provider config in `tenants.yaml`** | Single source of truth for tenant + model settings, read by Terraform |

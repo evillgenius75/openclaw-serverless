@@ -1,0 +1,40 @@
+# Builds and pushes agent + router images to Artifact Registry via Cloud Build.
+# Invoked by scripts/build.sh — no local Docker required.
+#
+# Substitutions (set by build.sh):
+#   _REGION  — GCP region (must match Artifact Registry location)
+#   _REPO    — Artifact Registry repository id
+#   _TAG     — image tag (default: latest)
+
+substitutions:
+  _REGION: us-central1
+  _REPO: openclaw-serverless
+  _TAG: latest
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+
+steps:
+  - name: gcr.io/cloud-builders/docker
+    id: build-router
+    waitFor: ["-"]
+    args:
+      - build
+      - --platform=linux/amd64
+      - -t
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/router:${_TAG}
+      - ./router
+
+  - name: gcr.io/cloud-builders/docker
+    id: build-agent
+    waitFor: ["-"]
+    args:
+      - build
+      - --platform=linux/amd64
+      - -t
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/agent:${_TAG}
+      - ./agent
+
+images:
+  - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/router:${_TAG}
+  - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/agent:${_TAG}

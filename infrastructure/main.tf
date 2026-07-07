@@ -101,6 +101,7 @@ resource "google_project_service" "required" {
       "secretmanager.googleapis.com",
       "artifactregistry.googleapis.com",
       "storage.googleapis.com",
+      "cloudbuild.googleapis.com",
     ],
     local.any_vertex_enabled ? ["aiplatform.googleapis.com"] : []
   ))
