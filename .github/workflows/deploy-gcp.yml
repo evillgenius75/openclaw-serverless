@@ -1,0 +1,118 @@
+name: Deploy to GCP
+
+on:
+  workflow_dispatch:
+    inputs:
+      setup_telegram:
+        description: "Register Telegram webhook after deploy"
+        type: boolean
+        default: true
+      skip_build:
+        description: "Skip Cloud Build (reuse existing images)"
+        type: boolean
+        default: false
+
+env:
+  PROJECT_ID: ejv-agent-harness
+  REGION: us-central1
+  TENANT_ID: ejv
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      - name: Patch tenants.yaml with Telegram user ID
+        env:
+          TELEGRAM_USER_ID: ${{ secrets.TELEGRAM_USER_ID }}
+        run: |
+          if [ -z "$TELEGRAM_USER_ID" ]; then
+            echo "ERROR: Add TELEGRAM_USER_ID repository secret (numeric id from @userinfobot)"
+            exit 1
+          fi
+          sed -i "s/REPLACE_WITH_TELEGRAM_USER_ID/${TELEGRAM_USER_ID}/g" tenants.yaml
+          grep telegram_user_id tenants.yaml
+
+      - name: Write terraform.tfvars
+        run: |
+          cat > infrastructure/terraform.tfvars <<EOF
+          project_id = "${{ env.PROJECT_ID }}"
+          region     = "${{ env.REGION }}"
+          skills_repo_url = ""
+          skills_repo_ref = "main"
+          vertex_location = "global"
+          default_model_primary = "google-vertex/gemini-2.5-flash"
+          default_model_fallbacks = []
+          enable_vertex_provider = true
+          enable_anthropic_provider = false
+          enable_openai_provider = false
+          enable_google_ai_studio_provider = false
+          agent_image  = "${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/openclaw-serverless/agent:latest"
+          router_image = "${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/openclaw-serverless/router:latest"
+          EOF
+
+      - name: Cloud Build
+        if: ${{ inputs.skip_build != true }}
+        run: |
+          gcloud builds submit . \
+            --project="${{ env.PROJECT_ID }}" \
+            --region="${{ env.REGION }}" \
+            --config=cloudbuild.yaml \
+            --substitutions="_TAG=latest,_REGION=${{ env.REGION }},_REPO=openclaw-serverless"
+
+      - name: Terraform apply
+        working-directory: infrastructure
+        run: |
+          terraform init -input=false
+          terraform apply -auto-approve -input=false
+
+      - name: Store Telegram secrets and register webhook
+        if: ${{ inputs.setup_telegram }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          if [ -z "$TELEGRAM_BOT_TOKEN" ]; then
+            echo "ERROR: Add TELEGRAM_BOT_TOKEN repository secret"
+            exit 1
+          fi
+
+          echo -n "$TELEGRAM_BOT_TOKEN" | gcloud secrets versions add \
+            "openclaw-sl-${{ env.TENANT_ID }}-telegram-token" --data-file=- 2>/dev/null || \
+          echo -n "$TELEGRAM_BOT_TOKEN" | gcloud secrets create \
+            "openclaw-sl-${{ env.TENANT_ID }}-telegram-token" --data-file=- --replication-policy=automatic
+
+          WEBHOOK_SECRET="$(openssl rand -hex 32)"
+          echo -n "$WEBHOOK_SECRET" | gcloud secrets versions add \
+            "openclaw-sl-${{ env.TENANT_ID }}-telegram-webhook-secret" --data-file=- 2>/dev/null || \
+          echo -n "$WEBHOOK_SECRET" | gcloud secrets create \
+            "openclaw-sl-${{ env.TENANT_ID }}-telegram-webhook-secret" --data-file=- --replication-policy=automatic
+
+          ROUTER_URL="$(cd infrastructure && terraform output -raw router_url)"
+          curl -fsS "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/setWebhook" \
+            -d "url=${ROUTER_URL}/webhook/telegram" \
+            -d "secret_token=${WEBHOOK_SECRET}" \
+            -d 'allowed_updates=["message","edited_message","callback_query"]'
+          echo "Webhook registered: ${ROUTER_URL}/webhook/telegram"
+
+      - name: Output URLs
+        working-directory: infrastructure
+        run: |
+          echo "Router URL: $(terraform output -raw router_url)"
+          echo "Tenant URL: $(terraform output -json tenant_urls | jq -r '.ejv')"
