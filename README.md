@@ -1,6 +1,9 @@
 # OpenClaw Serverless — Multi-Tenant GCP Deployment
 
 Serverless, per-tenant isolated [OpenClaw](https://openclaw.rocks) deployment on GCP Cloud Run with GCSFuse workspace persistence.
+
+Uses **Google Vertex AI (Gemini)** via the Cloud Run attached service account — no API keys required. Supports multiple model providers per tenant (Vertex, Anthropic, OpenAI, Google AI Studio).
+
 ## Architecture
 
 ```mermaid
@@ -16,7 +19,7 @@ flowchart LR
         subgraph TenantA["Tenant A"]
             direction TB
             CRA["Cloud Run\nInternal ingress"]
-            SAA["SA: openclaw-sl-a"]
+            SAA["SA: openclaw-sl-a\nroles/aiplatform.user"]
             GCSA[("GCS Bucket\n/data mount")]
             CRA --- SAA
             CRA -- "GCSFuse" --> GCSA
@@ -25,16 +28,19 @@ flowchart LR
         subgraph TenantB["Tenant B"]
             direction TB
             CRB["Cloud Run\nInternal ingress"]
-            SAB["SA: openclaw-sl-b"]
+            SAB["SA: openclaw-sl-b\nroles/aiplatform.user"]
             GCSB[("GCS Bucket\n/data mount")]
             CRB --- SAB
             CRB -- "GCSFuse" --> GCSB
         end
     end
 
+    subgraph VertexAI["Vertex AI"]
+        Gemini["Gemini Models\naiplatform.googleapis.com"]
+    end
+
     subgraph Secrets["Secret Manager"]
-        direction TB
-        Anthropic["Anthropic API Key\n(shared)"]
+        ProviderKeys["Optional API Keys\n(Anthropic, OpenAI, Gemini)"]
         TenantSecrets["Bot Tokens &\nWebhook Secrets\n(per-tenant)"]
     end
 
@@ -42,8 +48,9 @@ flowchart LR
     SL -- "webhook POST" --> Router
     Router -- "ID token\nauth" --> CRA
     Router -- "ID token\nauth" --> CRB
-    SAA -. "secretAccessor" .-> Anthropic
-    SAB -. "secretAccessor" .-> Anthropic
+    SAA -- "metadata ADC" --> Gemini
+    SAB -- "metadata ADC" --> Gemini
+    SAA -. "secretAccessor" .-> ProviderKeys
     SAA -. "secretAccessor" .-> TenantSecrets
     Router -. "secretAccessor" .-> TenantSecrets
 ```
@@ -57,6 +64,7 @@ sequenceDiagram
     participant Router as Router<br/>Cloud Run
     participant SM as Secret Manager
     participant Tenant as Tenant Service<br/>Cloud Run
+    participant Vertex as Vertex AI
     participant GCS as GCS Bucket
 
     User ->> Bot: Send message
@@ -69,12 +77,53 @@ sequenceDiagram
 
     activate Tenant
     Tenant ->> GCS: Read context (GCSFuse /data)
+    Tenant ->> Vertex: Generate response (SA ADC auth)
+    Vertex -->> Tenant: Model output
     Tenant ->> Bot: Stream response via Bot API
     Tenant ->> GCS: Persist state (GCSFuse /data)
     deactivate Tenant
 
     Bot ->> User: Deliver response
 ```
+
+## Model Providers
+
+This deployment follows [OpenClaw's provider configuration](https://docs.openclaw.ai/gateway/configuration) patterns. Each tenant Cloud Run service gets its own service account; Vertex AI calls authenticate via **Application Default Credentials** from the metadata server — no `GOOGLE_APPLICATION_CREDENTIALS` key file needed.
+
+| Provider | Auth | Default | Config |
+|----------|------|---------|--------|
+| **Google Vertex AI** | Cloud Run SA (`roles/aiplatform.user`) | Enabled | `google-vertex/gemini-2.5-flash` |
+| Anthropic | Secret Manager API key | Disabled | Set `providers.anthropic: true` |
+| OpenAI | Secret Manager API key | Disabled | Set `providers.openai: true` |
+| Google AI Studio | Secret Manager API key | Disabled | Set `providers.google: true` |
+
+Vertex AI env vars are injected automatically:
+
+- `GOOGLE_CLOUD_PROJECT` — your GCP project ID
+- `GOOGLE_CLOUD_LOCATION` — region (`global`, `us-central1`, etc.)
+
+The agent entrypoint writes an OpenClaw-aligned `openclaw.json` with:
+
+```json
+{
+  "agents": {
+    "defaults": {
+      "model": { "primary": "google-vertex/gemini-2.5-flash" }
+    }
+  },
+  "models": {
+    "mode": "merge",
+    "providers": {
+      "google-vertex": { "apiKey": "gcp-vertex-credentials" }
+    }
+  },
+  "plugins": {
+    "entries": { "google": { "enabled": true } }
+  }
+}
+```
+
+The `gcp-vertex-credentials` marker tells OpenClaw to use Bearer token auth via `google-auth-library`, which resolves credentials from the Cloud Run metadata server.
 
 ## Isolation Model
 
@@ -84,25 +133,27 @@ Each tenant gets strict resource isolation — zero cross-tenant data access:
 |----------|-------|-----------|
 | Cloud Run Service | Per-tenant | Separate container, SA, env vars |
 | GCS Bucket | Per-tenant | SA has `objectAdmin` on own bucket only |
-| Service Account | Per-tenant | No IAM bindings to other tenant resources |
-| Secrets | Per-tenant | Tenant SA can only access own secrets + shared Anthropic key |
+| Service Account | Per-tenant | `roles/aiplatform.user` for Vertex; no cross-tenant IAM |
+| Secrets | Per-tenant | Tenant SA can only access own secrets + enabled provider keys |
 | Network | Per-tenant | Internal ingress — only router can reach tenant services |
+| Vertex AI billing | Per-tenant SA | IAM audit trail per tenant service account |
 
 ## Directory Structure
 
 ```
 openclaw-serverless/
-├── tenants.yaml              # Tenant definitions (single source of truth)
+├── cloudbuild.yaml           # Cloud Build config for agent + router images
+├── tenants.yaml              # Tenant definitions + model/provider defaults
 ├── agent/
 │   ├── Dockerfile            # Extends openclaw-gateway base image
-│   └── entrypoint.sh         # Config generation + skills sync + gateway start
+│   └── entrypoint.sh         # OpenClaw config generation + gateway start
 ├── router/
 │   ├── Dockerfile            # Node.js webhook router
 │   ├── index.js              # Telegram/Slack signature validation + tenant routing
 │   └── package.json
 ├── infrastructure/
-│   ├── main.tf               # Provider, backend, shared resources (AR, Anthropic secret)
-│   ├── tenant.tf             # Per-tenant: SA, GCS, secrets, Cloud Run service
+│   ├── main.tf               # Provider, APIs, Artifact Registry, optional provider secrets
+│   ├── tenant.tf             # Per-tenant: SA, GCS, Vertex IAM, Cloud Run service
 │   ├── router.tf             # Router: SA, Cloud Run service, public IAM
 │   ├── outputs.tf            # Webhook URLs, tenant URLs, bucket names
 │   ├── variables.tf          # Input variables
@@ -119,7 +170,9 @@ openclaw-serverless/
 - GCP project with billing enabled
 - `gcloud` CLI authenticated
 - `terraform` or `opentofu` installed
-- Docker with `linux/amd64` build support
+- Vertex AI API enabled (Terraform enables this automatically when Vertex provider is on)
+
+No local Docker installation is required — images are built remotely via [Cloud Build](https://cloud.google.com/build).
 
 ### 1. Clone and configure
 
@@ -129,41 +182,48 @@ cd openclaw-serverless
 
 export PROJECT_ID=your-gcp-project-id
 export REGION=us-central1
-export REGISTRY="${REGION}-docker.pkg.dev/${PROJECT_ID}/openclaw"
+export REGISTRY="${REGION}-docker.pkg.dev/${PROJECT_ID}/openclaw-serverless"
 
 gcloud config set project $PROJECT_ID
 ```
 
 ### 2. Enable APIs and create Artifact Registry
 
+Terraform enables required APIs on apply, but you can pre-enable them:
+
 ```bash
 gcloud services enable run.googleapis.com \
   secretmanager.googleapis.com \
-  artifactregistry.googleapis.com
+  artifactregistry.googleapis.com \
+  cloudbuild.googleapis.com \
+  aiplatform.googleapis.com
 
-gcloud artifacts repositories create openclaw \
+gcloud artifacts repositories create openclaw-serverless \
   --repository-format=docker \
   --location=$REGION
 ```
 
-### 3. Build and push container images
+### 3. Build and push container images (Cloud Build)
 
 ```bash
 ./scripts/build.sh
+# Optional: ./scripts/build.sh --tag v1.0.0
 ```
 
-### 4. Store your Anthropic API key
+This submits a Cloud Build job that builds both images in parallel and pushes them to Artifact Registry. View build logs in the [Cloud Build console](https://console.cloud.google.com/cloud-build/builds).
 
-```bash
-echo -n "sk-ant-..." | gcloud secrets create openclaw-sl-anthropic-api-key \
-  --data-file=- --replication-policy=automatic
-```
-
-### 5. Define your tenant
+### 4. Define your tenant
 
 Edit `tenants.yaml`:
 
 ```yaml
+defaults:
+  model:
+    primary: google-vertex/gemini-2.5-flash
+    vertex_location: global
+  providers:
+    vertex: true
+
 tenants:
   alice:
     display_name: "Alice Smith"
@@ -178,17 +238,20 @@ tenants:
 
 Find your Telegram user ID by messaging [@userinfobot](https://t.me/userinfobot).
 
-### 6. Deploy infrastructure
+### 5. Deploy infrastructure
 
 ```bash
 cd infrastructure
+cp terraform.tfvars.example terraform.tfvars
 # Edit terraform.tfvars with your project ID, region, and image URIs
 terraform init
 terraform plan -out=tfplan
 terraform apply tfplan
 ```
 
-### 7. Create a Telegram bot and store secrets
+No API keys are required for Vertex AI — the tenant service account gets `roles/aiplatform.user` automatically.
+
+### 6. Create a Telegram bot and store secrets
 
 Message [@BotFather](https://t.me/botfather) → `/newbot` → copy the token.
 
@@ -202,7 +265,7 @@ openssl rand -hex 32 | gcloud secrets versions add \
   openclaw-sl-alice-telegram-webhook-secret --data-file=-
 ```
 
-### 8. Register the Telegram webhook
+### 7. Register the Telegram webhook
 
 ```bash
 ROUTER_URL=$(cd infrastructure && terraform output -raw router_url)
@@ -214,38 +277,113 @@ curl "https://api.telegram.org/bot${YOUR_BOT_TOKEN}/setWebhook" \
   -d "secret_token=${WEBHOOK_SECRET}"
 ```
 
-### 9. Update the agent config
+### 8. Redeploy the agent image
 
-Edit `agent/entrypoint.sh` and add your Telegram user ID to the `allowFrom` array:
-
-```json
-"allowFrom": ["YOUR_TELEGRAM_USER_ID"],
-```
-
-Rebuild and push the agent image, then deploy a new Cloud Run revision:
+After setting `telegram_user_id` in `tenants.yaml`, rebuild and redeploy so the allowlist is applied:
 
 ```bash
 ./scripts/build.sh
-gcloud run services update openclaw-alice --region=$REGION \
-  --image=${REGISTRY}/agent:latest
+terraform apply   # picks up new image + injects TENANT_TELEGRAM_USER_ID
 ```
 
 Send a message to your bot. First response takes ~15-20 seconds (cold start); subsequent messages are fast.
 
+## Configuring Model Providers
+
+### Vertex AI (default)
+
+Vertex is enabled by default. Configure in `tenants.yaml`:
+
+```yaml
+defaults:
+  model:
+    primary: google-vertex/gemini-2.5-flash
+    fallbacks:
+      - google-vertex/gemini-2.5-pro
+    vertex_location: global   # or us-central1, europe-west1, etc.
+  providers:
+    vertex: true
+```
+
+Per-tenant override:
+
+```yaml
+tenants:
+  bob:
+    model:
+      primary: google-vertex/gemini-3-flash-preview
+      vertex_location: us-central1
+```
+
+Available model refs use the `google-vertex/` prefix. See [OpenClaw model providers](https://docs.openclaw.ai/providers/models) for the current catalog.
+
+### Optional: Anthropic
+
+```yaml
+defaults:
+  providers:
+    vertex: true
+    anthropic: true
+  model:
+    primary: google-vertex/gemini-2.5-flash
+    fallbacks:
+      - anthropic/claude-sonnet-4-6
+```
+
+Store the API key:
+
+```bash
+echo -n "sk-ant-..." | gcloud secrets create openclaw-sl-anthropic-api-key \
+  --data-file=- --replication-policy=automatic
+```
+
+### Optional: OpenAI
+
+```yaml
+defaults:
+  providers:
+    openai: true
+```
+
+```bash
+echo -n "sk-..." | gcloud secrets create openclaw-sl-openai-api-key \
+  --data-file=- --replication-policy=automatic
+```
+
+### Optional: Google AI Studio (API key, not Vertex)
+
+```yaml
+defaults:
+  providers:
+    google: true
+  model:
+    primary: google/gemini-2.5-flash
+```
+
+```bash
+echo -n "AIza..." | gcloud secrets create openclaw-sl-gemini-api-key \
+  --data-file=- --replication-policy=automatic
+```
+
 ## Adding More Tenants
 
-1. Add an entry to `tenants.yaml`
+1. Add an entry to `tenants.yaml` with `telegram_user_id`
 2. Create the tenant's secrets (bot token + webhook secret)
 3. Run `terraform apply`
 4. Set the Telegram webhook
-5. Add the user ID to `allowFrom` in `entrypoint.sh`, rebuild, and redeploy
+5. Rebuild and redeploy the agent image if needed
 
-Each tenant is a fully independent island with no shared state beyond the Anthropic API key.
+Each tenant is a fully independent island with its own service account, GCS bucket, and Vertex AI IAM identity.
 
 ## Key Design Decisions
 
 | Decision | Rationale |
 |----------|-----------|
+| **Vertex AI via service account ADC** | No API keys to manage; Cloud Run metadata server provides credentials automatically |
+| **Cloud Build for images** | No local Docker required; builds run in GCP and push directly to Artifact Registry |
+| **`gcp-vertex-credentials` marker** | Required for OpenClaw to use Bearer auth instead of API key on Cloud Run (no credentials file) |
+| **OpenClaw-aligned `openclaw.json`** | Matches main repo config: `agents.defaults.model`, `models.providers`, `plugins.entries` |
+| **Provider config in `tenants.yaml`** | Single source of truth for tenant + model settings, read by Terraform |
 | **GCSFuse over sync scripts** | Cloud Run v2 native volume mounts — no sidecar or sync daemon needed |
 | **Shared router, isolated tenants** | Single public endpoint validates signatures; tenant services use internal ingress only |
 | **Config as JSON at `$OPENCLAW_STATE_DIR/openclaw.json`** | OpenClaw reads config from this path, not `XDG_CONFIG_HOME` |
@@ -258,7 +396,8 @@ Each tenant is a fully independent island with no shared state beyond the Anthro
 
 - **`min_instances: 0`** — free at idle, ~15s cold start
 - **`min_instances: 1`** — always warm, costs ~$50-70/month per tenant (2 vCPU / 2 GiB)
-- **No NAT gateway** — Cloud Run has direct internet egress, unlike the AWS AgentCore pattern
+- **Vertex AI** — billed per token via your GCP project; no separate API key billing
+- **No NAT gateway** — Cloud Run has direct internet egress
 - **GCS storage** — negligible for agent workspace data (pennies/month)
 
 ## License

@@ -6,6 +6,16 @@ region     = "us-central1"
 skills_repo_url = ""
 skills_repo_ref = "main"
 
+# Model provider defaults (Vertex AI via Cloud Run service account)
+vertex_location       = "global"
+default_model_primary = "google-vertex/gemini-2.5-flash"
+default_model_fallbacks = []
+
+enable_vertex_provider            = true
+enable_anthropic_provider         = false
+enable_openai_provider            = false
+enable_google_ai_studio_provider  = false
+
 # Updated after running: scripts/build.sh
-agent_image  = "us-central1-docker.pkg.dev/your-gcp-project-id/openclaw/agent:latest"
-router_image = "us-central1-docker.pkg.dev/your-gcp-project-id/openclaw/router:latest"
+agent_image  = "us-central1-docker.pkg.dev/your-gcp-project-id/openclaw-serverless/agent:latest"
+router_image = "us-central1-docker.pkg.dev/your-gcp-project-id/openclaw-serverless/router:latest"
