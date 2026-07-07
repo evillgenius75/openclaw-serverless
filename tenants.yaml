@@ -1,3 +1,15 @@
+# Global defaults for all tenants (overridable per tenant below)
+defaults:
+  model:
+    primary: google-vertex/gemini-2.5-flash
+    fallbacks: []
+    vertex_location: global
+  providers:
+    vertex: true
+    anthropic: false
+    openai: false
+    google: false
+
 tenants:
   alice:
     display_name: "Alice Smith"
@@ -8,3 +20,12 @@ tenants:
     max_instances: 1
     cpu: "2"
     memory: "2Gi"
+    # Optional per-tenant model overrides:
+    # model:
+    #   primary: google-vertex/gemini-3-flash-preview
+    #   fallbacks:
+    #     - google-vertex/gemini-2.5-pro
+    #   vertex_location: us-central1
+    # providers:
+    #   vertex: true
+    #   anthropic: true

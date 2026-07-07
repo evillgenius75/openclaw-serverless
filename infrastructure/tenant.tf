@@ -7,6 +7,17 @@ resource "google_service_account" "tenant" {
   display_name = "OpenClaw Serverless - ${try(each.value.display_name, each.key)}"
 }
 
+# Vertex AI access via Cloud Run attached service account (metadata-server ADC)
+resource "google_project_iam_member" "tenant_vertex_user" {
+  for_each = {
+    for k, v in local.tenant_model_config : k => v if v.vertex_enabled
+  }
+
+  project = var.project_id
+  role    = "roles/aiplatform.user"
+  member  = "serviceAccount:${google_service_account.tenant[each.key].email}"
+}
+
 # ---------------------------------------------------------------------------
 # Per-tenant: GCS Workspace Bucket (strict isolation)
 # ---------------------------------------------------------------------------
@@ -52,10 +63,35 @@ resource "google_storage_bucket_iam_member" "tenant_bucket_access" {
 # Per-tenant: Secret Manager
 # ---------------------------------------------------------------------------
 
-# Shared Anthropic key — each tenant SA gets accessor
+# Shared Anthropic key — each tenant SA gets accessor when Anthropic is enabled
 resource "google_secret_manager_secret_iam_member" "tenant_anthropic_key" {
-  for_each  = local.tenants
-  secret_id = google_secret_manager_secret.anthropic_api_key.secret_id
+  for_each = {
+    for k, v in local.tenant_model_config : k => v if v.anthropic_enabled
+  }
+
+  secret_id = google_secret_manager_secret.anthropic_api_key[0].secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.tenant[each.key].email}"
+}
+
+# Shared OpenAI key
+resource "google_secret_manager_secret_iam_member" "tenant_openai_key" {
+  for_each = {
+    for k, v in local.tenant_model_config : k => v if v.openai_enabled
+  }
+
+  secret_id = google_secret_manager_secret.openai_api_key[0].secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.tenant[each.key].email}"
+}
+
+# Shared Gemini (AI Studio) key
+resource "google_secret_manager_secret_iam_member" "tenant_gemini_key" {
+  for_each = {
+    for k, v in local.tenant_model_config : k => v if v.google_enabled
+  }
+
+  secret_id = google_secret_manager_secret.gemini_api_key[0].secret_id
   role      = "roles/secretmanager.secretAccessor"
   member    = "serviceAccount:${google_service_account.tenant[each.key].email}"
 }
@@ -203,14 +239,104 @@ resource "google_cloud_run_v2_service" "tenant" {
         value = var.skills_repo_ref
       }
 
-      # Anthropic API key from shared secret
+      # -----------------------------------------------------------------------
+      # Model provider configuration (passed to entrypoint for openclaw.json)
+      # -----------------------------------------------------------------------
       env {
-        name = "ANTHROPIC_API_KEY"
-        value_source {
-          secret_key_ref {
-            secret  = google_secret_manager_secret.anthropic_api_key.secret_id
-            version = "latest"
+        name  = "OPENCLAW_MODEL_PRIMARY"
+        value = local.tenant_model_config[each.key].primary
+      }
+
+      env {
+        name  = "OPENCLAW_MODEL_FALLBACKS"
+        value = jsonencode(local.tenant_model_config[each.key].fallbacks)
+      }
+
+      env {
+        name  = "OPENCLAW_PROVIDER_VERTEX"
+        value = tostring(local.tenant_model_config[each.key].vertex_enabled)
+      }
+
+      env {
+        name  = "OPENCLAW_PROVIDER_ANTHROPIC"
+        value = tostring(local.tenant_model_config[each.key].anthropic_enabled)
+      }
+
+      env {
+        name  = "OPENCLAW_PROVIDER_OPENAI"
+        value = tostring(local.tenant_model_config[each.key].openai_enabled)
+      }
+
+      env {
+        name  = "OPENCLAW_PROVIDER_GOOGLE"
+        value = tostring(local.tenant_model_config[each.key].google_enabled)
+      }
+
+      # Vertex AI — uses Cloud Run attached service account (no API key)
+      dynamic "env" {
+        for_each = local.tenant_model_config[each.key].vertex_enabled ? [1] : []
+        content {
+          name  = "GOOGLE_CLOUD_PROJECT"
+          value = var.project_id
+        }
+      }
+
+      dynamic "env" {
+        for_each = local.tenant_model_config[each.key].vertex_enabled ? [1] : []
+        content {
+          name  = "GOOGLE_CLOUD_LOCATION"
+          value = local.tenant_model_config[each.key].vertex_location
+        }
+      }
+
+      # Optional Anthropic API key from shared secret
+      dynamic "env" {
+        for_each = local.tenant_model_config[each.key].anthropic_enabled ? [1] : []
+        content {
+          name = "ANTHROPIC_API_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.anthropic_api_key[0].secret_id
+              version = "latest"
+            }
           }
+        }
+      }
+
+      # Optional OpenAI API key from shared secret
+      dynamic "env" {
+        for_each = local.tenant_model_config[each.key].openai_enabled ? [1] : []
+        content {
+          name = "OPENAI_API_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.openai_api_key[0].secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
+
+      # Optional Gemini (AI Studio) API key from shared secret
+      dynamic "env" {
+        for_each = local.tenant_model_config[each.key].google_enabled ? [1] : []
+        content {
+          name = "GEMINI_API_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.gemini_api_key[0].secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
+
+      # Telegram allowlist user ID (injected into openclaw.json allowFrom)
+      dynamic "env" {
+        for_each = try(each.value.telegram_enabled, false) && try(each.value.telegram_user_id, "") != "" ? [1] : []
+        content {
+          name  = "TENANT_TELEGRAM_USER_ID"
+          value = each.value.telegram_user_id
         }
       }
 
@@ -276,4 +402,6 @@ resource "google_cloud_run_v2_service" "tenant" {
     component  = "openclaw-serverless"
     tenant     = each.key
   }
+
+  depends_on = [google_project_service.required]
 }

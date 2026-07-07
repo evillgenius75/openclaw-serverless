@@ -1,6 +1,8 @@
 # Base OpenClaw gateway image — change tag as needed
 # Pull the OpenClaw gateway base image from GHCR or your own registry.
 # See https://openclaw.rocks for available tags.
+# Pin to a recent gateway image with google-vertex + metadata-server ADC support.
+# Update periodically — see https://github.com/openclaw/openclaw/releases
 ARG BASE_IMAGE=ghcr.io/openclaw-rocks/openclaw-gateway:latest
 FROM ${BASE_IMAGE}
 

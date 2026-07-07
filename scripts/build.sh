@@ -19,7 +19,7 @@ if [[ -z "${PROJECT_ID:-}" || -z "${REGION:-}" ]]; then
   exit 1
 fi
 
-REPO="${REGION}-docker.pkg.dev/${PROJECT_ID}/openclaw"
+REPO="${REGION}-docker.pkg.dev/${PROJECT_ID}/openclaw-serverless"
 
 echo "==> Building router image"
 docker build \
